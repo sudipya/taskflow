@@ -2,6 +2,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 
 type Task = {
@@ -25,12 +26,27 @@ type Board = {
   columns: Column[];
 };
 
+type BoardMember = {
+  user_id: string;
+  email: string;
+  role: string;
+};
+
 const colors = ["#a78bfa", "#38bdf8", "#34d399", "#fbbf24", "#f472b6"];
 
 export default function Home() {
+  const router = useRouter();
+
   const [boards, setBoards] = useState<Board[]>([]);
   const [activeBoardId, setActiveBoardId] = useState("");
   const [loading, setLoading] = useState(true);
+  const [userId, setUserId] = useState("");
+  const [userEmail, setUserEmail] = useState("");
+  const [boardRoles, setBoardRoles] = useState<Record<string, string>>({});
+  const [members, setMembers] = useState<BoardMember[]>([]);
+  const [memberEmail, setMemberEmail] = useState("");
+  const [memberRole, setMemberRole] = useState<"member" | "viewer">("member");
+  const [membersLoading, setMembersLoading] = useState(false);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -43,7 +59,34 @@ export default function Home() {
   const tasks = activeBoard?.tasks ?? [];
   const columns = activeBoard?.columns ?? [];
 
-  async function loadBoards() {
+  const activeRole = boardRoles[activeBoardId] ?? "";
+  const isOwner = activeRole === "owner";
+  const canManageTasks = isOwner || activeRole === "member";
+
+  // LOAD BOARDS AND USER PERMISSIONS
+  async function loadBoards(currentUserId: string) {
+    setLoading(true);
+
+    const { data: memberships, error: membershipError } = await supabase
+      .from("board_members")
+      .select("board_id, role")
+      .eq("user_id", currentUserId);
+
+    if (membershipError) {
+      console.error(membershipError);
+      alert("Could not load permissions: " + membershipError.message);
+      setLoading(false);
+      return;
+    }
+
+    const roles: Record<string, string> = {};
+
+    (memberships ?? []).forEach((membership) => {
+      roles[membership.board_id] = membership.role;
+    });
+
+    setBoardRoles(roles);
+
     const { data: boardData, error: boardError } = await supabase
       .from("boards")
       .select("*")
@@ -126,47 +169,156 @@ export default function Home() {
     setLoading(false);
   }
 
+  // CHECK LOGIN
   useEffect(() => {
-    loadBoards();
-  }, []);
+    let cancelled = false;
 
-  async function createBoard() {
-    const name = prompt("Enter your new board name:");
-    if (!name?.trim()) return;
+    async function checkLogin() {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
 
-    const { data, error } = await supabase
-      .from("boards")
-      .insert({ title: name.trim() })
-      .select()
-      .single();
+      if (cancelled) return;
+
+      if (!session) {
+        router.replace("/login");
+        return;
+      }
+
+      setUserId(session.user.id);
+      setUserEmail(session.user.email ?? "");
+
+      await loadBoards(session.user.id);
+    }
+
+    checkLogin();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT") {
+        router.replace("/login");
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      subscription.unsubscribe();
+    };
+  }, [router]);
+
+  // LOAD TEAM MEMBERS (OWNER ONLY)
+  async function loadMembers(boardId: string) {
+    setMembersLoading(true);
+    const { data, error } = await supabase.rpc("get_board_members", {
+      p_board_id: boardId,
+    });
+
+    if (error) {
+      console.error(error);
+      alert("Could not load team members: " + error.message);
+      setMembers([]);
+    } else {
+      setMembers((data ?? []) as BoardMember[]);
+    }
+    setMembersLoading(false);
+  }
+
+  useEffect(() => {
+    if (activeBoardId && isOwner) {
+      loadMembers(activeBoardId);
+    } else {
+      setMembers([]);
+    }
+  }, [activeBoardId, isOwner]);
+
+  // ADD A TEAM MEMBER
+  async function addMember() {
+    if (!isOwner || !activeBoardId) return;
+    if (!memberEmail.trim()) {
+      alert("Enter the email address of an existing TaskFlow user.");
+      return;
+    }
+
+    const { error } = await supabase.rpc("add_board_member_by_email", {
+      p_board_id: activeBoardId,
+      p_email: memberEmail.trim(),
+      p_role: memberRole,
+    });
 
     if (error) {
       alert(error.message);
       return;
     }
 
-    const defaultLists = ["To Do", "In Progress", "Completed"];
+    alert("Team member added successfully.");
+    setMemberEmail("");
+    await loadMembers(activeBoardId);
+    await loadBoards(userId);
+  }
 
-    const { error: listError } = await supabase.from("lists").insert(
-      defaultLists.map((list, index) => ({
-        board_id: data.id,
-        title: list,
-        position: index,
-      }))
-    );
+  // REMOVE A TEAM MEMBER
+  async function removeMember(memberId: string) {
+    if (!isOwner || !activeBoardId) return;
+    if (memberId === userId) {
+      alert("You cannot remove yourself as the board owner.");
+      return;
+    }
+    if (!confirm("Remove this person from the board?")) return;
 
-    if (listError) {
-      alert(listError.message);
+    const { error } = await supabase
+      .from("board_members")
+      .delete()
+      .eq("board_id", activeBoardId)
+      .eq("user_id", memberId);
+
+    if (error) {
+      alert(error.message);
       return;
     }
 
-    await loadBoards();
-    setActiveBoardId(data.id);
+    await loadMembers(activeBoardId);
   }
 
+  // LOGOUT
+  async function logout() {
+    const { error } = await supabase.auth.signOut();
+
+    if (error) {
+      alert(error.message);
+      return;
+    }
+
+    router.replace("/login");
+  }
+
+  // CREATE BOARD (secure database function)
+  async function createBoard() {
+    if (!userId) return;
+
+    const name = prompt("Enter your new board name:");
+    if (!name?.trim()) return;
+
+    const { data: newBoardId, error } = await supabase.rpc(
+      "create_board_with_defaults",
+      { p_title: name.trim() }
+    );
+
+    if (error) {
+      alert("Could not create board: " + error.message);
+      return;
+    }
+
+    await loadBoards(userId);
+    setActiveBoardId(newBoardId);
+  }
+
+  // RENAME BOARD
   async function renameBoard() {
-    const name = prompt("Enter a new board name:", activeBoard?.name);
-    if (!name?.trim() || !activeBoard) return;
+    if (!isOwner || !activeBoard) return;
+
+    const name = prompt("Enter a new board name:", activeBoard.name);
+    if (!name?.trim()) return;
 
     const { error } = await supabase
       .from("boards")
@@ -178,16 +330,12 @@ export default function Home() {
       return;
     }
 
-    await loadBoards();
+    await loadBoards(userId);
   }
 
+  // DELETE BOARD
   async function deleteBoard() {
-    if (!activeBoard) return;
-
-    if (boards.length <= 1) {
-      alert("You must keep at least one board.");
-      return;
-    }
+    if (!isOwner || !activeBoard) return;
 
     if (!confirm(`Delete "${activeBoard.name}" and all its tasks?`)) return;
 
@@ -202,11 +350,12 @@ export default function Home() {
     }
 
     setActiveBoardId("");
-    await loadBoards();
+    await loadBoards(userId);
   }
 
+  // ADD LIST
   async function addColumn() {
-    if (!activeBoard) return;
+    if (!isOwner || !activeBoard) return;
 
     const name = prompt("Enter your new list name:");
     if (!name?.trim()) return;
@@ -222,10 +371,13 @@ export default function Home() {
       return;
     }
 
-    await loadBoards();
+    await loadBoards(userId);
   }
 
+  // RENAME LIST
   async function renameColumn(columnId: string) {
+    if (!isOwner) return;
+
     const column = columns.find((c) => c.id === columnId);
     if (!column) return;
 
@@ -242,10 +394,13 @@ export default function Home() {
       return;
     }
 
-    await loadBoards();
+    await loadBoards(userId);
   }
 
+  // DELETE LIST
   async function deleteColumn(columnId: string) {
+    if (!isOwner) return;
+
     const column = columns.find((c) => c.id === columnId);
     if (!column) return;
 
@@ -261,10 +416,13 @@ export default function Home() {
       return;
     }
 
-    await loadBoards();
+    await loadBoards(userId);
   }
 
+  // OPEN NEW TASK
   function openNewTask(columnStatus = columns[0]?.id ?? "") {
+    if (!canManageTasks) return;
+
     if (!columnStatus) {
       alert("Create a list first.");
       return;
@@ -278,7 +436,10 @@ export default function Home() {
     setModalOpen(true);
   }
 
+  // OPEN EDIT TASK
   function openEditTask(task: Task) {
+    if (!canManageTasks) return;
+
     setEditingId(task.id);
     setTitle(task.title);
     setDescription(task.description);
@@ -287,7 +448,10 @@ export default function Home() {
     setModalOpen(true);
   }
 
+  // SAVE TASK
   async function saveTask() {
+    if (!canManageTasks) return;
+
     if (!title.trim()) {
       alert("Please enter a task title.");
       return;
@@ -328,10 +492,13 @@ export default function Home() {
     }
 
     setModalOpen(false);
-    await loadBoards();
+    await loadBoards(userId);
   }
 
+  // MOVE TASK
   async function moveTask(taskId: string, newStatus: string) {
+    if (!canManageTasks) return;
+
     const { error } = await supabase
       .from("cards")
       .update({ list_id: newStatus })
@@ -342,10 +509,13 @@ export default function Home() {
       return;
     }
 
-    await loadBoards();
+    await loadBoards(userId);
   }
 
+  // DELETE TASK
   async function deleteTask(taskId: string) {
+    if (!canManageTasks) return;
+
     const { error } = await supabase
       .from("cards")
       .delete()
@@ -356,7 +526,7 @@ export default function Home() {
       return;
     }
 
-    await loadBoards();
+    await loadBoards(userId);
   }
 
   if (loading) {
@@ -405,27 +575,52 @@ export default function Home() {
         </div>
 
         <div className="sidebar-bottom">
-          <div className="avatar">S</div>
-          <div>
-            <strong>My Workspace</strong>
-            <small>Free plan</small>
+          <div className="avatar">
+            {(userEmail[0] ?? "S").toUpperCase()}
           </div>
+          <div>
+            <strong>{userEmail || "My Workspace"}</strong>
+            <small>TaskFlow account</small>
+          </div>
+          <button onClick={logout}>Log out</button>
         </div>
       </aside>
 
       <section className="main-area">
         <header className="topbar">
           <div className="breadcrumb">
-            Workspace <span>/</span> <strong>{activeBoard?.name ?? "Boards"}</strong>
+            Workspace <span>/</span>{" "}
+            <strong>{activeBoard?.name ?? "Boards"}</strong>
           </div>
-          <div className="profile">S</div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            {activeRole && (
+              <span
+                style={{
+                  padding: "7px 12px",
+                  borderRadius: 20,
+                  background: "#eee7ff",
+                  color: "#7041c5",
+                  fontSize: 12,
+                  fontWeight: 700,
+                }}
+              >
+                {activeRole.toUpperCase()}
+              </span>
+            )}
+            <div className="profile">
+              {(userEmail[0] ?? "S").toUpperCase()}
+            </div>
+          </div>
         </header>
 
         <div className="content">
           {!activeBoard ? (
             <div>
               <h1>Welcome to TaskFlow</h1>
-              <p className="subtitle">Create a board to get started.</p>
+              <p className="subtitle">
+                Create a board to get started.
+              </p>
               <button className="add-button" onClick={createBoard}>
                 + Create board
               </button>
@@ -435,20 +630,38 @@ export default function Home() {
               <div className="welcome-row">
                 <div>
                   <p className="eyebrow">YOUR WORKSPACE</p>
-                  <h1>{activeBoard.name} <span>✦</span></h1>
-                  <p className="subtitle">Organize your work. Get things done.</p>
-                  <div className="board-management">
-                    <button onClick={renameBoard}>✎ Rename board</button>
-                    <button onClick={deleteBoard}>× Delete board</button>
-                  </div>
+                  <h1>
+                    {activeBoard.name} <span>✦</span>
+                  </h1>
+                  <p className="subtitle">
+                    Organize your work. Get things done.
+                  </p>
+
+                  <p style={{ fontSize: 13, color: "#777", marginTop: 8 }}>
+                    Your role: <strong>{activeRole.toUpperCase()}</strong>
+                  </p>
+
+                  {isOwner && (
+                    <div className="board-management">
+                      <button onClick={renameBoard}>✎ Rename board</button>
+                      <button onClick={deleteBoard}>× Delete board</button>
+                    </div>
+                  )}
                 </div>
 
                 <button
                   className="ai-button"
                   onClick={() => {
-                    const remaining = tasks.filter((t) => t.status !== columns.find((c) => c.title.toLowerCase().includes("completed"))?.id);
+                    const completedColumn = columns.find((c) =>
+                      c.title.toLowerCase().includes("completed")
+                    );
+
+                    const completed = tasks.filter(
+                      (t) => t.status === completedColumn?.id
+                    ).length;
+
                     alert(
-                      `Board summary\n\nTotal tasks: ${tasks.length}\nRemaining tasks: ${remaining.length}\nCompleted tasks: ${tasks.length - remaining.length}`
+                      `Board summary\n\nTotal tasks: ${tasks.length}\nRemaining tasks: ${tasks.length - completed}\nCompleted tasks: ${completed}`
                     );
                   }}
                 >
@@ -456,24 +669,129 @@ export default function Home() {
                 </button>
               </div>
 
+              {isOwner && (
+                <section
+                  style={{
+                    background: "#ffffff",
+                    border: "1px solid #eeeaf5",
+                    borderRadius: 16,
+                    padding: 20,
+                    marginBottom: 24,
+                    boxShadow: "0 4px 18px rgba(40, 25, 70, 0.04)",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                    <div>
+                      <h2 style={{ margin: 0, fontSize: 18 }}>Team members</h2>
+                      <p style={{ margin: "5px 0 0", color: "#777", fontSize: 13 }}>
+                        Add existing TaskFlow users and manage board access.
+                      </p>
+                    </div>
+                    <span style={{ fontSize: 12, color: "#7041c5", fontWeight: 700 }}>
+                      {members.length} {members.length === 1 ? "member" : "members"}
+                    </span>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 10, marginTop: 16, flexWrap: "wrap" }}>
+                    <input
+                      className="form-input"
+                      style={{ flex: "1 1 220px", minWidth: 180 }}
+                      type="email"
+                      placeholder="Enter registered user's email"
+                      value={memberEmail}
+                      onChange={(e) => setMemberEmail(e.target.value)}
+                    />
+                    <select
+                      className="form-input"
+                      style={{ width: 130 }}
+                      value={memberRole}
+                      onChange={(e) => setMemberRole(e.target.value as "member" | "viewer")}
+                    >
+                      <option value="member">Member</option>
+                      <option value="viewer">Viewer</option>
+                    </select>
+                    <button className="add-button" onClick={addMember}>
+                      + Add member
+                    </button>
+                  </div>
+
+                  <div style={{ marginTop: 16 }}>
+                    {membersLoading ? (
+                      <p style={{ color: "#777", fontSize: 13 }}>Loading team...</p>
+                    ) : members.length === 0 ? (
+                      <p style={{ color: "#777", fontSize: 13 }}>No team members found.</p>
+                    ) : (
+                      members.map((member) => (
+                        <div
+                          key={member.user_id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 12,
+                            padding: "11px 0",
+                            borderTop: "1px solid #f0edf5",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 14, fontWeight: 600, overflowWrap: "anywhere" }}>
+                              {member.email || member.user_id}
+                              {member.user_id === userId ? " (You)" : ""}
+                            </div>
+                            <div style={{ color: "#888", fontSize: 12, marginTop: 3 }}>
+                              {member.role.toUpperCase()}
+                            </div>
+                          </div>
+                          {member.role !== "owner" && (
+                            <button
+                              onClick={() => removeMember(member.user_id)}
+                              style={{
+                                border: "1px solid #f1d8dc",
+                                background: "#fff7f8",
+                                color: "#bd4658",
+                                borderRadius: 8,
+                                padding: "7px 10px",
+                                cursor: "pointer",
+                                fontSize: 12,
+                                flexShrink: 0,
+                              }}
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </section>
+              )}
+
               <div className="stats">
                 <div className="stat-card">
                   <span>Total tasks</span>
                   <strong>{tasks.length}</strong>
                 </div>
+
                 <div className="stat-card">
                   <span>In progress</span>
                   <strong>
                     {tasks.filter((t) =>
-                      columns.find((c) => c.id === t.status)?.title.toLowerCase().includes("progress")
+                      columns
+                        .find((c) => c.id === t.status)
+                        ?.title.toLowerCase()
+                        .includes("progress")
                     ).length}
                   </strong>
                 </div>
+
                 <div className="stat-card">
                   <span>Completed</span>
                   <strong>
                     {tasks.filter((t) =>
-                      columns.find((c) => c.id === t.status)?.title.toLowerCase().includes("completed")
+                      columns
+                        .find((c) => c.id === t.status)
+                        ?.title.toLowerCase()
+                        .includes("completed")
                     ).length}
                   </strong>
                 </div>
@@ -481,11 +799,25 @@ export default function Home() {
 
               <div className="board-heading">
                 <h2>Project board</h2>
+
                 <div className="board-actions">
-                  <button className="list-add-button" onClick={addColumn}>+ Add list</button>
-                  <button className="add-button" onClick={() => openNewTask()}>
-                    + Add task
-                  </button>
+                  {isOwner && (
+                    <button
+                      className="list-add-button"
+                      onClick={addColumn}
+                    >
+                      + Add list
+                    </button>
+                  )}
+
+                  {canManageTasks && (
+                    <button
+                      className="add-button"
+                      onClick={() => openNewTask()}
+                    >
+                      + Add task
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -494,8 +826,12 @@ export default function Home() {
                   <div
                     className="column"
                     key={column.id}
-                    onDragOver={(e) => e.preventDefault()}
+                    onDragOver={(e) => {
+                      if (canManageTasks) e.preventDefault();
+                    }}
                     onDrop={(e) => {
+                      if (!canManageTasks) return;
+
                       const id = e.dataTransfer.getData("taskId");
                       if (id) moveTask(id, column.id);
                     }}
@@ -512,11 +848,28 @@ export default function Home() {
                         </span>
                       </div>
 
-                      <div className="list-actions">
-                        <button onClick={() => openNewTask(column.id)} title="Add task">+</button>
-                        <button onClick={() => renameColumn(column.id)} title="Rename list">✎</button>
-                        <button onClick={() => deleteColumn(column.id)} title="Delete list">×</button>
-                      </div>
+                      {isOwner && (
+                        <div className="list-actions">
+                          <button
+                            onClick={() => openNewTask(column.id)}
+                            title="Add task"
+                          >
+                            +
+                          </button>
+                          <button
+                            onClick={() => renameColumn(column.id)}
+                            title="Rename list"
+                          >
+                            ✎
+                          </button>
+                          <button
+                            onClick={() => deleteColumn(column.id)}
+                            title="Delete list"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     <div className="task-list">
@@ -526,41 +879,67 @@ export default function Home() {
                           <article
                             className="task-card"
                             key={task.id}
-                            draggable
-                            onDragStart={(e) =>
-                              e.dataTransfer.setData("taskId", task.id)
-                            }
+                            draggable={canManageTasks}
+                            onDragStart={(e) => {
+                              if (canManageTasks) {
+                                e.dataTransfer.setData("taskId", task.id);
+                              }
+                            }}
                           >
                             <div className="task-top">
-                              <span className={`priority ${task.priority.toLowerCase()}`}>
+                              <span
+                                className={`priority ${task.priority.toLowerCase()}`}
+                              >
                                 {task.priority}
                               </span>
-                              <div className="task-actions">
-                                <button className="edit-button" onClick={() => openEditTask(task)}>✎</button>
-                                <button className="delete-button" onClick={() => deleteTask(task.id)}>×</button>
-                              </div>
+
+                              {canManageTasks && (
+                                <div className="task-actions">
+                                  <button
+                                    className="edit-button"
+                                    onClick={() => openEditTask(task)}
+                                  >
+                                    ✎
+                                  </button>
+                                  <button
+                                    className="delete-button"
+                                    onClick={() => deleteTask(task.id)}
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              )}
                             </div>
 
                             <h3>{task.title}</h3>
                             <p>{task.description || "No description"}</p>
 
                             <div className="task-footer">
-                              <div className="mini-avatar">S</div>
-                              <span>My Workspace</span>
+                              <div className="mini-avatar">
+                                {(userEmail[0] ?? "S").toUpperCase()}
+                              </div>
+                              <span>TaskFlow</span>
                             </div>
                           </article>
                         ))}
                     </div>
 
-                    <button className="column-add" onClick={() => openNewTask(column.id)}>
-                      + Add a task
-                    </button>
+                    {canManageTasks && (
+                      <button
+                        className="column-add"
+                        onClick={() => openNewTask(column.id)}
+                      >
+                        + Add a task
+                      </button>
+                    )}
                   </div>
                 ))}
 
-                <button className="add-column-card" onClick={addColumn}>
-                  + Add another list
-                </button>
+                {isOwner && (
+                  <button className="add-column-card" onClick={addColumn}>
+                    + Add another list
+                  </button>
+                )}
               </div>
 
               <p className="footer-note">
@@ -571,12 +950,23 @@ export default function Home() {
         </div>
       </section>
 
-      {modalOpen && (
-        <div className="modal-overlay" onClick={() => setModalOpen(false)}>
-          <div className="task-modal" onClick={(e) => e.stopPropagation()}>
+      {modalOpen && canManageTasks && (
+        <div
+          className="modal-overlay"
+          onClick={() => setModalOpen(false)}
+        >
+          <div
+            className="task-modal"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
               <h2>{editingId ? "Edit task" : "Create a task"}</h2>
-              <button className="modal-close" onClick={() => setModalOpen(false)}>×</button>
+              <button
+                className="modal-close"
+                onClick={() => setModalOpen(false)}
+              >
+                ×
+              </button>
             </div>
 
             <label className="form-label">Task title</label>
@@ -600,7 +990,9 @@ export default function Home() {
             <select
               className="form-input"
               value={priority}
-              onChange={(e) => setPriority(e.target.value as Task["priority"])}
+              onChange={(e) =>
+                setPriority(e.target.value as Task["priority"])
+              }
             >
               <option value="High">High</option>
               <option value="Medium">Medium</option>
@@ -621,9 +1013,13 @@ export default function Home() {
             </select>
 
             <div className="modal-actions">
-              <button className="cancel-button" onClick={() => setModalOpen(false)}>
+              <button
+                className="cancel-button"
+                onClick={() => setModalOpen(false)}
+              >
                 Cancel
               </button>
+
               <button className="save-button" onClick={saveTask}>
                 {editingId ? "Save changes" : "Create task"}
               </button>
